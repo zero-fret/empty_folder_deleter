@@ -1,0 +1,49 @@
+# Build output
+/build/
+/dist/
+/out/
+/cmake-build-*/
+
+# Compiled binaries and intermediate files
+*.exe
+*.dll
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+install_manifest.txt
+compile_commands.json
+
+# Logs
+*.log
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# Visual Studio Code
+.vscode/
+
+# JetBrains IDEs
+.idea/
+
+# Windows generated files
+Thumbs.db
+desktop.ini
+
+# macOS generated files
+.DS_Store
