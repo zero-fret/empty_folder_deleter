@@ -8,7 +8,7 @@ if(MSVC)
 endif()
 
 project(empty_folder_deleter
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Safely remove empty directories from selected Windows drives"
     LANGUAGES CXX)
 

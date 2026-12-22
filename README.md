@@ -11,10 +11,11 @@ The executable is statically linked, so it does not require MinGW or Visual C++ 
 - Interactive drive selection when started without arguments.
 - Process every ready writable drive with `all`.
 - Process one or more selected drives, such as `c` or `c d`.
-- Recursively removes nested folders that become empty after their empty children are removed.
-- Leaves folders containing files or non-empty subfolders untouched.
-- Never deletes the selected drive's root directory.
+- Recursively removes directories that are empty when inspected.
+- Never attempts to delete a parent directory that contains child folders; only the empty leaf folders inside it are removed.
+- Leaves folders containing files, subfolders, or reparse points untouched.
 - Skips symbolic links, junctions, and other reparse points.
+- Gracefully skips protected or in-use directories instead of treating them as fatal errors.
 - Supports long Windows paths.
 - Includes dry-run and verbose output modes.
 - Returns useful exit codes for scripts and scheduled tasks.
@@ -61,28 +62,31 @@ Drive matching is substring-based as requested: if the input contains `all`, all
 | Option | Description |
 | --- | --- |
 | `-n`, `--dry-run` | Print folders that would be removed without deleting them. |
-| `-v`, `--verbose` | Print each deleted or skipped directory. |
+| `-v`, `--verbose` | Print each deleted, kept, or skipped directory. |
 | `-h`, `--help` | Show help. |
 | `--version` | Show the version. |
 
 ## How it works
 
-For each selected drive, the tool performs a post-order directory traversal:
+For each selected drive, the tool walks the directory tree and inspects every directory:
 
-1. Files and reparse points mark their parent directory as non-removable.
-2. Child directories are processed before their parent.
-3. A directory is removed only when Windows confirms that it is empty.
-4. If a folder contains a file, a non-empty child, a link, or an item that could not be enumerated, it is retained.
-5. The drive root itself is never removed.
+1. A directory is considered empty only when it contains no entries.
+2. Directories containing files, subfolders, or reparse points are never passed to the delete operation.
+3. Empty child directories inside a non-empty parent are still removed, but the parent itself is kept.
+4. Symbolic links, junctions, and other reparse points are skipped and never traversed.
+5. Protected or in-use directories are skipped and reported in the summary.
+6. The drive root itself is never removed.
 
-Using the operating system's empty-directory removal operation provides an additional safety check: a directory that gains a file during scanning cannot be removed as though it were empty.
+Using the operating system's empty-directory removal operation provides an additional safety check: a directory that gains a file between inspection and removal cannot be removed as though it were empty.
+
+Because parent directories are not re-evaluated after their empty children are removed, a tree such as `parent\empty-child` leaves `parent` in place and removes only `empty-child`. Run the tool again if you also want to remove newly emptied parents.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | The operation completed, was cancelled, or ran in dry-run mode. |
-| `1` | One or more directories could not be enumerated or removed. |
+| `0` | The operation completed, was cancelled, or ran in dry-run mode. Protected or in-use directories may have been skipped. |
+| `1` | An unexpected directory enumeration or removal error occurred. |
 | `2` | Invalid arguments or no usable drive was selected. |
 
 ## Building from source

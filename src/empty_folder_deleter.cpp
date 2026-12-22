@@ -30,7 +30,7 @@
 
 namespace {
 
-constexpr const wchar_t* kVersion = L"1.0.0";
+constexpr const wchar_t* kVersion = L"1.1.0";
 const std::wstring kExtendedPathPrefix = L"\\\\?\\";
 const std::wstring kExtendedUncPrefix = L"\\\\?\\UNC\\";
 
@@ -58,19 +58,27 @@ struct Stats {
     unsigned long long deleted = 0;
     unsigned long long wouldDelete = 0;
     unsigned long long skippedReparsePoints = 0;
+    unsigned long long skippedProtected = 0;
     unsigned long long errors = 0;
 };
 
-struct DirectoryFrame {
-    explicit DirectoryFrame(std::wstring directoryPath)
-        : path(std::move(directoryPath)) {}
-
-    std::wstring path;
-    std::vector<std::wstring> childDirectories;
-    std::size_t nextChild = 0;
-    bool enumerated = false;
-    bool blocked = false;
+enum class DirectoryState {
+    Empty,
+    NonEmpty,
+    Skipped,
+    Error,
 };
+
+struct DirectoryContents {
+    DirectoryState state = DirectoryState::Empty;
+    std::vector<std::wstring> childDirectories;
+};
+
+bool isAccessOrSharingError(DWORD error) {
+    return error == ERROR_ACCESS_DENIED ||
+           error == ERROR_SHARING_VIOLATION ||
+           error == ERROR_LOCK_VIOLATION;
+}
 
 std::wstring toLower(std::wstring value) {
     for (wchar_t& ch : value) {
@@ -385,132 +393,175 @@ void printWindowsError(const std::wstring& action,
     }
 }
 
-// Processes a drive root using iterative post-order traversal. A directory is
-// removed only after all of its removable child directories have been removed
-// and only when Windows confirms that it is empty.
-bool processDriveTree(const std::wstring& root,
-                      const Config& config,
-                      Stats& stats) {
-    std::vector<DirectoryFrame> stack;
-    stack.emplace_back(toExtendedPath(root));
+DirectoryContents inspectDirectory(const std::wstring& path,
+                                   const Config& config,
+                                   Stats& stats) {
+    DirectoryContents contents;
+    const std::wstring searchPattern = joinPath(path, L"*");
 
-    while (!stack.empty()) {
-        DirectoryFrame& frame = stack.back();
+    WIN32_FIND_DATAW entry{};
+    HANDLE findHandle = FindFirstFileW(searchPattern.c_str(), &entry);
 
-        if (!frame.enumerated) {
-            frame.enumerated = true;
+    if (findHandle == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
 
-            const std::wstring searchPattern =
-                joinPath(frame.path, L"*");
+        // Windows reports ERROR_FILE_NOT_FOUND when a wildcard query matches
+        // no entries. For a directory that means it is empty.
+        if (error == ERROR_FILE_NOT_FOUND ||
+            error == ERROR_PATH_NOT_FOUND) {
+            contents.state = DirectoryState::Empty;
+        } else if (isAccessOrSharingError(error)) {
+            contents.state = DirectoryState::Skipped;
+            ++stats.skippedProtected;
 
-            WIN32_FIND_DATAW entry{};
-            HANDLE findHandle =
-                FindFirstFileW(searchPattern.c_str(), &entry);
-
-            if (findHandle == INVALID_HANDLE_VALUE) {
-                const DWORD error = GetLastError();
-
-                if (error != ERROR_FILE_NOT_FOUND &&
-                    error != ERROR_PATH_NOT_FOUND) {
-                    ++stats.errors;
-                    printWindowsError(
-                        L"Enumerating directory", frame.path, error);
-                }
-
-                frame.blocked = true;
-            } else {
-                do {
-                    if (std::wcscmp(entry.cFileName, L".") == 0 ||
-                        std::wcscmp(entry.cFileName, L"..") == 0) {
-                        continue;
-                    }
-
-                    const std::wstring childPath =
-                        joinPath(frame.path, entry.cFileName);
-                    const DWORD attributes = entry.dwFileAttributes;
-
-                    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                        // Never delete symlinks, junctions, or cloud
-                        // placeholder links. Removing a link must not be
-                        // confused with removing the linked directory.
-                        ++stats.skippedReparsePoints;
-                        frame.blocked = true;
-
-                        if (config.verbose) {
-                            std::wcout
-                                << L"[SKIPPED LINK] "
-                                << toDisplayPath(childPath) << L'\n';
-                        }
-                    } else if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                        frame.childDirectories.push_back(childPath);
-                    } else {
-                        // Any file means this directory is not empty and must
-                        // not be removed during this run.
-                        frame.blocked = true;
-                    }
-                } while (FindNextFileW(findHandle, &entry));
-
-                const DWORD error = GetLastError();
-                if (error != ERROR_NO_MORE_FILES) {
-                    ++stats.errors;
-                    printWindowsError(
-                        L"Enumerating directory", frame.path, error);
-                    frame.blocked = true;
-                }
-
-                FindClose(findHandle);
+            if (config.verbose) {
+                std::wcout << L"[SKIPPED] Cannot inspect: "
+                           << toDisplayPath(path) << L'\n';
             }
+        } else {
+            contents.state = DirectoryState::Error;
+            ++stats.errors;
+            printWindowsError(L"Enumerating directory", path, error);
         }
 
-        if (frame.nextChild < frame.childDirectories.size()) {
-            const std::wstring child =
-                frame.childDirectories[frame.nextChild++];
-            stack.emplace_back(child);
+        return contents;
+    }
+
+    bool sawEntry = false;
+
+    do {
+        if (std::wcscmp(entry.cFileName, L".") == 0 ||
+            std::wcscmp(entry.cFileName, L"..") == 0) {
             continue;
         }
 
-        const bool isDriveRoot = stack.size() == 1;
-        bool removable = !frame.blocked && !isDriveRoot;
+        sawEntry = true;
 
-        if (removable) {
-            const std::wstring displayPath = toDisplayPath(frame.path);
+        const std::wstring childPath =
+            joinPath(path, entry.cFileName);
+        const DWORD attributes = entry.dwFileAttributes;
 
-            if (config.dryRun) {
-                ++stats.wouldDelete;
-                if (config.verbose) {
-                    std::wcout << L"[DRY RUN] Would remove: "
-                               << displayPath << L'\n';
-                }
-            } else if (RemoveDirectoryW(frame.path.c_str())) {
-                ++stats.deleted;
-                if (config.verbose) {
-                    std::wcout << L"[DELETED] " << displayPath << L'\n';
-                }
-            } else {
-                const DWORD error = GetLastError();
-                removable = false;
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            // Never delete or traverse symlinks, junctions, or cloud
+            // placeholder links.
+            ++stats.skippedReparsePoints;
 
-                if (error == ERROR_DIR_NOT_EMPTY ||
-                    error == ERROR_FILE_NOT_FOUND ||
-                    error == ERROR_PATH_NOT_FOUND) {
-                    // Another process may have changed the directory while
-                    // it was being processed. This is not a tool failure.
-                    if (config.verbose && error == ERROR_DIR_NOT_EMPTY) {
-                        std::wcout << L"[KEPT] Directory is not empty: "
-                                   << displayPath << L'\n';
-                    }
-                } else {
-                    ++stats.errors;
-                    printWindowsError(
-                        L"Removing directory", frame.path, error);
-                }
+            if (config.verbose) {
+                std::wcout << L"[SKIPPED LINK] "
+                           << toDisplayPath(childPath) << L'\n';
             }
+        } else if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            contents.childDirectories.push_back(childPath);
+        }
+    } while (FindNextFileW(findHandle, &entry));
+
+    const DWORD error = GetLastError();
+    FindClose(findHandle);
+
+    if (sawEntry) {
+        contents.state = DirectoryState::NonEmpty;
+        return contents;
+    }
+
+    if (error != ERROR_NO_MORE_FILES) {
+        if (isAccessOrSharingError(error)) {
+            contents.state = DirectoryState::Skipped;
+            ++stats.skippedProtected;
+
+            if (config.verbose) {
+                std::wcout << L"[SKIPPED] Cannot inspect: "
+                           << toDisplayPath(path) << L'\n';
+            }
+        } else {
+            contents.state = DirectoryState::Error;
+            ++stats.errors;
+            printWindowsError(L"Enumerating directory", path, error);
         }
 
-        stack.pop_back();
+        return contents;
+    }
 
-        if (!stack.empty() && !removable) {
-            stack.back().blocked = true;
+    // The handle was valid but no entries were returned.
+    contents.state = DirectoryState::Empty;
+    return contents;
+}
+
+// Processes a drive using a non-cascading traversal. A directory is removed
+// only when it is empty at the time it is inspected. Parent directories that
+// contain child directories are kept, even if some empty children are removed
+// first.
+bool processDriveTree(const std::wstring& root,
+                      const Config& config,
+                      Stats& stats) {
+    const std::wstring extendedRoot = toExtendedPath(root);
+    std::vector<std::wstring> pending;
+    pending.push_back(extendedRoot);
+
+    while (!pending.empty()) {
+        std::wstring path = std::move(pending.back());
+        pending.pop_back();
+
+        DirectoryContents contents = inspectDirectory(path, config, stats);
+
+        if (contents.state == DirectoryState::NonEmpty) {
+            // Never attempt to delete a directory that contains anything.
+            // Still visit child directories to find empty descendants.
+            for (const std::wstring& child : contents.childDirectories) {
+                pending.push_back(child);
+            }
+            continue;
+        }
+
+        if (contents.state != DirectoryState::Empty) {
+            continue;
+        }
+
+        // The drive root itself is never removed, even if it has no entries.
+        if (path == extendedRoot) {
+            continue;
+        }
+
+        const std::wstring displayPath = toDisplayPath(path);
+
+        if (config.dryRun) {
+            ++stats.wouldDelete;
+            if (config.verbose) {
+                std::wcout << L"[DRY RUN] Would remove: "
+                           << displayPath << L'\n';
+            }
+            continue;
+        }
+
+        if (RemoveDirectoryW(path.c_str())) {
+            ++stats.deleted;
+            if (config.verbose) {
+                std::wcout << L"[DELETED] " << displayPath << L'\n';
+            }
+            continue;
+        }
+
+        const DWORD error = GetLastError();
+
+        if (error == ERROR_DIR_NOT_EMPTY) {
+            // Something was created in the directory after inspection.
+            // Leave it alone; this is not an error.
+            if (config.verbose) {
+                std::wcout << L"[KEPT] Directory became non-empty: "
+                           << displayPath << L'\n';
+            }
+        } else if (error == ERROR_FILE_NOT_FOUND ||
+                   error == ERROR_PATH_NOT_FOUND) {
+            // The directory disappeared after inspection.
+            continue;
+        } else if (isAccessOrSharingError(error)) {
+            ++stats.skippedProtected;
+            if (config.verbose) {
+                std::wcout << L"[SKIPPED] Cannot remove: "
+                           << displayPath << L'\n';
+            }
+        } else {
+            ++stats.errors;
+            printWindowsError(L"Removing directory", path, error);
         }
     }
 
@@ -540,6 +591,11 @@ bool processDrive(const std::wstring& root, const Config& config) {
                    << stats.skippedReparsePoints << L'\n';
     }
 
+    if (stats.skippedProtected > 0) {
+        std::wcout << L"Protected or in-use directories skipped: "
+                   << stats.skippedProtected << L'\n';
+    }
+
     if (stats.errors > 0) {
         std::wcout << L"Errors encountered: " << stats.errors << L'\n';
     }
@@ -550,8 +606,9 @@ bool processDrive(const std::wstring& root, const Config& config) {
 void printHelp() {
     std::wcout
         << L"Empty Folder Deleter " << kVersion << L"\n\n"
-        << L"Recursively removes empty directories from selected Windows "
-           L"drives.\n\n"
+        << L"Recursively removes directories that are empty when inspected "
+           L"from selected\nWindows drives. Parent directories that contain "
+           L"children are kept.\n\n"
         << L"Usage:\n"
         << L"  empty_folder_deleter.exe\n"
         << L"  empty_folder_deleter.exe all [options]\n"
@@ -566,7 +623,7 @@ void printHelp() {
            L"drive.\n\n"
         << L"Options:\n"
         << L"  -n, --dry-run   Report what would be removed without deleting.\n"
-        << L"  -v, --verbose   Print each processed directory.\n"
+        << L"  -v, --verbose   Print each inspected or skipped directory.\n"
         << L"  -h, --help      Show this help message.\n"
         << L"      --version   Show the version.\n\n"
         << L"Examples:\n"
@@ -685,8 +742,8 @@ int main() {
             std::wcout << L"  " << root << L'\n';
         }
         std::wcout
-            << L"Directories containing files, non-empty child folders, "
-               L"or reparse points will be kept.\n";
+            << L"Directories containing files, child folders, or reparse "
+               L"points will be kept.\n";
     }
 
     bool allDrivesSucceeded = true;
